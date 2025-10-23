@@ -10,7 +10,8 @@
 (define-constant ERR_PAYMENT_FAILED (err u108))
 (define-constant ERR_INVALID_AMOUNT (err u109))
 (define-constant ERR_CONTRACT_EXPIRED (err u110))
-
+(define-constant ERR_DISPUTE_NOT_FOUND (err u111))
+(define-constant ERR_INVALID_RESOLUTION (err u112))
 (define-constant STATUS_CREATED u0)
 (define-constant STATUS_ACTIVE u1)
 (define-constant STATUS_COMPLETED u2)
@@ -22,8 +23,12 @@
 (define-constant MILESTONE_APPROVED u2)
 (define-constant MILESTONE_DISPUTED u3)
 
+(define-constant DISPUTE_OPEN u0)
+(define-constant DISPUTE_RESOLVED u1)
 (define-data-var next-contract-id uint u1)
 (define-data-var next-milestone-id uint u1)
+(define-data-var next-dispute-id uint u1)
+(define-data-var arbiter principal CONTRACT_OWNER)
 
 (define-map contracts
     uint
@@ -340,14 +345,15 @@
     )
     (let (
             (contract-data (unwrap! (get-contract contract-id) ERR_CONTRACT_NOT_FOUND))
-            (dispute-id (var-get next-contract-id))
+            (dispute-id (var-get next-dispute-id))
             (current-block u1000)
         )
         (asserts!
             (or (is-eq tx-sender (get employer contract-data)) (is-eq tx-sender (get contractor contract-data)))
             ERR_NOT_AUTHORIZED
         )
-        (asserts! (is-eq (get status contract-data) STATUS_ACTIVE)
+        (asserts!
+            (or (is-eq (get status contract-data) STATUS_ACTIVE) (is-eq (get status contract-data) STATUS_DISPUTED))
             ERR_INVALID_STATUS
         )
 
@@ -356,7 +362,7 @@
             milestone-id: milestone-id,
             raised-by: tx-sender,
             reason: reason,
-            status: u0,
+            status: DISPUTE_OPEN,
             created-at: current-block,
             resolved-at: none,
         })
@@ -364,7 +370,78 @@
         (map-set contracts contract-id
             (merge contract-data { status: STATUS_DISPUTED })
         )
+        (var-set next-dispute-id (+ dispute-id u1))
 
         (ok dispute-id)
+    )
+)
+
+(define-public (set-arbiter (new-arbiter principal))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+        (var-set arbiter new-arbiter)
+        (ok true)
+    )
+)
+
+(define-public (resolve-dispute
+        (dispute-id uint)
+        (pay-to-contractor uint)
+        (refund-to-employer uint)
+    )
+    (let (
+            (dispute-data (unwrap! (map-get? disputes dispute-id) ERR_DISPUTE_NOT_FOUND))
+            (contract-id (get contract-id dispute-data))
+            (contract-data (unwrap! (get-contract contract-id) ERR_CONTRACT_NOT_FOUND))
+            (current-block u1000)
+            (employer (get employer contract-data))
+            (contractor (get contractor contract-data))
+            (remaining (- (get total-amount contract-data) (get paid-amount contract-data)))
+            (arb (var-get arbiter))
+        )
+        (asserts! (is-eq tx-sender arb) ERR_NOT_AUTHORIZED)
+        (asserts! (is-eq (get status contract-data) STATUS_DISPUTED)
+            ERR_INVALID_STATUS
+        )
+        (asserts! (is-eq (get status dispute-data) DISPUTE_OPEN)
+            ERR_INVALID_STATUS
+        )
+        (asserts! (<= (+ pay-to-contractor refund-to-employer) remaining)
+            ERR_INVALID_RESOLUTION
+        )
+
+        (if (> pay-to-contractor u0)
+            (try! (as-contract (stx-transfer? pay-to-contractor tx-sender contractor)))
+            true
+        )
+        (if (> refund-to-employer u0)
+            (try! (as-contract (stx-transfer? refund-to-employer tx-sender employer)))
+            true
+        )
+
+        (let (
+                (new-paid (+ (get paid-amount contract-data) pay-to-contractor))
+                (new-total (- (get total-amount contract-data) refund-to-employer))
+            )
+            (map-set contracts contract-id
+                (merge contract-data {
+                    paid-amount: new-paid,
+                    total-amount: new-total,
+                    status: (if (is-eq new-paid new-total)
+                        STATUS_COMPLETED
+                        STATUS_ACTIVE
+                    ),
+                })
+            )
+        )
+
+        (map-set disputes dispute-id
+            (merge dispute-data {
+                status: DISPUTE_RESOLVED,
+                resolved-at: (some current-block),
+            })
+        )
+
+        (ok true)
     )
 )
